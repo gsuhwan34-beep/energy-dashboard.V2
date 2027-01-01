@@ -14,7 +14,7 @@ app.use((req, res, next) => {
 });
 
 // [블록체인 세팅]
-const RPC_URL = 'https://sepolia-rollup.arbitrum.io/rpc';
+const RPC_URL = process.env.RPC_URL || 'https://sepolia-rollup.arbitrum.io/rpc';
 const provider = new ethers.JsonRpcProvider(RPC_URL);
 
 const METER_ADDRESS = '0xb551a87e38E7A838d9E8C3ef2CDbD40725Ad6a7B';
@@ -35,7 +35,12 @@ const WON_ADDRESS = '0x884486C95F186F4Bc37D0cC9CBc23DF88829fdBB';
 const WON_ABI = ["event Transfer(address indexed from, address indexed to, uint256 value)"];
 const wonContract = new ethers.Contract(WON_ADDRESS, WON_ABI, provider);
 
-const START_BLOCK = 260000000; 
+const START_BLOCK = 260000000;
+const MAX_BLOCK_RANGE = 9_000_000; // Arbitrum Sepolia public RPC allows up to 10,000,000 blocks per eth_getLogs
+const MIN_BLOCK_RANGE = 100_000;
+const LOG_CACHE_TTL_MS = 10_000;
+const BLOCK_NUM_CACHE_TTL_MS = 5_000;
+const RPC_SPACING_MS = 180;
 const MAY_22_TIMESTAMP = Math.floor(new Date('2026-05-22T00:00:00+09:00').getTime() / 1000);
 
 const DEFAULT_SUPPLIERS = [
@@ -46,13 +51,205 @@ const DEFAULT_SUPPLIERS = [
 const { getPresetRate } = require('./lib/presetSuppliers');
 const { bootstrapPresetLedgerRates } = require('./lib/bootstrapLedgerRates');
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Gentle global RPC queue to avoid 429 Too Many Requests on public Arbitrum Sepolia RPC
+let rpcQueueTail = Promise.resolve();
+let lastRpcCallMs = 0;
+
+function enqueueRpc(fn) {
+  const run = rpcQueueTail.then(async () => {
+    const wait = RPC_SPACING_MS - (Date.now() - lastRpcCallMs);
+    if (wait > 0) await sleep(wait);
+    lastRpcCallMs = Date.now();
+    return fn();
+  });
+  rpcQueueTail = run.catch(() => {});
+  return run;
+}
+
+function isRateLimitOrTransient(err) {
+  const msg = String(err?.message || err?.shortMessage || '').toLowerCase();
+  const status = err?.info?.responseStatus || err?.status;
+  return (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('too many requests') ||
+    msg.includes('rate limit') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('504')
+  );
+}
+
+function isBlockRangeError(err) {
+  const msg = String(err?.message || err?.shortMessage || err?.error?.message || '').toLowerCase();
+  return (
+    msg.includes('narrow the block range') ||
+    msg.includes('block range') ||
+    msg.includes('too many results') ||
+    msg.includes('exceeds max') ||
+    msg.includes('10000000')
+  );
+}
+
+async function rpcWithRetry(fn, maxAttempts = 5) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await enqueueRpc(fn);
+    } catch (err) {
+      attempt += 1;
+      if (attempt >= maxAttempts || !isRateLimitOrTransient(err)) {
+        throw err;
+      }
+      const delayMs = Math.min(4000, 400 * (2 ** (attempt - 1))) + Math.floor(Math.random() * 200);
+      await sleep(delayMs);
+    }
+  }
+}
+
+let cachedBlockNumber = null;
+let cachedBlockNumberAt = 0;
+let pendingBlockNumberPromise = null;
+
+async function getLatestBlockNumber() {
+  if (cachedBlockNumber !== null && Date.now() - cachedBlockNumberAt < BLOCK_NUM_CACHE_TTL_MS) {
+    return cachedBlockNumber;
+  }
+  if (pendingBlockNumberPromise) return pendingBlockNumberPromise;
+  pendingBlockNumberPromise = rpcWithRetry(() => provider.getBlockNumber())
+    .then((bn) => {
+      cachedBlockNumber = bn;
+      cachedBlockNumberAt = Date.now();
+      return bn;
+    })
+    .finally(() => {
+      pendingBlockNumberPromise = null;
+    });
+  return pendingBlockNumberPromise;
+}
+
+// Per-(contractAddress, eventTopic0) incremental log cache so each contract stream is scanned in 9M-block chunks once
+const eventLogCache = new Map();
+const eventLogInFlight = new Map();
+
+function topicMatches(logTopic, filterTopic) {
+  if (filterTopic === null || filterTopic === undefined) return true;
+  if (!logTopic) return false;
+  const lt = String(logTopic).toLowerCase();
+  if (Array.isArray(filterTopic)) {
+    return filterTopic.some((t) => t != null && String(t).toLowerCase() === lt);
+  }
+  return String(filterTopic).toLowerCase() === lt;
+}
+
+function filterLogsByTopics(logs, topics) {
+  if (!topics || topics.length <= 1) return logs;
+  return logs.filter((log) => {
+    const logTopics = log.topics || [];
+    for (let i = 1; i < topics.length; i += 1) {
+      if (!topicMatches(logTopics[i], topics[i])) return false;
+    }
+    return true;
+  });
+}
+
+async function queryLogsRangeAdaptive(contract, baseFilter, fromBlock, toBlock) {
+  const collected = [];
+  let cursor = fromBlock;
+  let chunkSize = MAX_BLOCK_RANGE;
+
+  while (cursor <= toBlock) {
+    const end = Math.min(toBlock, cursor + chunkSize - 1);
+    try {
+      const chunkLogs = await rpcWithRetry(() => contract.queryFilter(baseFilter, cursor, end));
+      for (const l of chunkLogs) collected.push(l);
+      cursor = end + 1;
+      if (chunkSize < MAX_BLOCK_RANGE) {
+        chunkSize = Math.min(MAX_BLOCK_RANGE, chunkSize * 2);
+      }
+    } catch (err) {
+      if (isBlockRangeError(err) && chunkSize > MIN_BLOCK_RANGE) {
+        chunkSize = Math.max(MIN_BLOCK_RANGE, Math.floor(chunkSize / 2));
+        continue;
+      }
+      throw err;
+    }
+  }
+  return collected;
+}
+
+async function syncBaseEventLogs(contract, topic0, startBlock = START_BLOCK) {
+  const contractAddr = (await contract.getAddress()).toLowerCase();
+  const cacheKey = `${contractAddr}:${String(topic0).toLowerCase()}`;
+  const now = Date.now();
+  const existing = eventLogCache.get(cacheKey);
+
+  if (existing && now - existing.lastSyncMs < LOG_CACHE_TTL_MS) {
+    return existing.logs;
+  }
+  if (eventLogInFlight.has(cacheKey)) {
+    return eventLogInFlight.get(cacheKey);
+  }
+
+  const syncPromise = (async () => {
+    const latestBlock = await getLatestBlockNumber();
+    const state = eventLogCache.get(cacheKey) || {
+      lastBlock: startBlock - 1,
+      logs: [],
+      seenKeys: new Set(),
+      lastSyncMs: 0,
+    };
+
+    const scanFrom = state.lastBlock + 1;
+    if (scanFrom <= latestBlock) {
+      const ev = contract.interface.getEvent(topic0);
+      const baseFilter = ev ? contract.filters[ev.name]() : topic0;
+      const newLogs = await queryLogsRangeAdaptive(contract, baseFilter, scanFrom, latestBlock);
+      for (const log of newLogs) {
+        const dedupKey = `${log.transactionHash}:${log.index}`;
+        if (!state.seenKeys.has(dedupKey)) {
+          state.seenKeys.add(dedupKey);
+          state.logs.push(log);
+        }
+      }
+      state.lastBlock = latestBlock;
+    }
+    state.lastSyncMs = Date.now();
+    eventLogCache.set(cacheKey, state);
+    return state.logs;
+  })().finally(() => {
+    eventLogInFlight.delete(cacheKey);
+  });
+
+  eventLogInFlight.set(cacheKey, syncPromise);
+  return syncPromise;
+}
+
+async function queryFilterChunked(contract, filter, startBlock = START_BLOCK) {
+  const topics = await filter.getTopicFilter();
+  const topic0 = topics?.[0];
+  if (!topic0 || Array.isArray(topic0)) {
+    const latestBlock = await getLatestBlockNumber();
+    return queryLogsRangeAdaptive(contract, filter, startBlock, latestBlock);
+  }
+  const allEventLogs = await syncBaseEventLogs(contract, topic0, startBlock);
+  return filterLogsByTopics(allEventLogs, topics);
+}
+
 const blockTimestampCache = new Map();
 
 async function getBlockTimestamp(blockNumber) {
   if (blockTimestampCache.has(blockNumber)) {
     return blockTimestampCache.get(blockNumber);
   }
-  const block = await provider.getBlock(blockNumber);
+  const block = await rpcWithRetry(() => provider.getBlock(blockNumber));
   const timestamp = block ? block.timestamp : Math.floor(Date.now() / 1000);
   blockTimestampCache.set(blockNumber, timestamp);
   return timestamp;
@@ -70,12 +267,9 @@ function normalizePowerValue(powerValue, timestamp) {
   return value;
 }
 
-let consumerMeterDevicesCache = null;
-
 async function getKnownConsumerMeterDevices() {
-  if (consumerMeterDevicesCache) return consumerMeterDevicesCache;
   const filter = meterContract.filters.EnergyDataRecorded();
-  const logs = await meterContract.queryFilter(filter, START_BLOCK, 'latest');
+  const logs = await queryFilterChunked(meterContract, filter, START_BLOCK);
   const set = new Set();
   for (const log of logs) {
     try {
@@ -84,8 +278,7 @@ async function getKnownConsumerMeterDevices() {
       // skip malformed logs
     }
   }
-  consumerMeterDevicesCache = Array.from(set);
-  return consumerMeterDevicesCache;
+  return Array.from(set);
 }
 
 async function buildMeterReadingsMap(devices) {
@@ -100,7 +293,7 @@ async function buildMeterReadingsMap(devices) {
 
 async function fetchConsumerReadings(consumerWallet) {
   const filter = meterContract.filters.EnergyDataRecorded(consumerWallet);
-  const logs = await meterContract.queryFilter(filter, START_BLOCK, 'latest');
+  const logs = await queryFilterChunked(meterContract, filter, START_BLOCK);
 
   const readings = logs.map((log) => {
     const timestamp = Number(log.args[2]);
@@ -126,7 +319,7 @@ async function fetchConsumerReadings(consumerWallet) {
 
 async function fetchProducerProductions(producer) {
   const filter = producerMeterContract.filters.EnergyProduced(producer);
-  const logs = await producerMeterContract.queryFilter(filter, START_BLOCK, 'latest');
+  const logs = await queryFilterChunked(producerMeterContract, filter, START_BLOCK);
 
   const productions = logs.map((log) => {
     const timestamp = Number(log.args[2]);
@@ -155,7 +348,7 @@ async function fetchProducerProductions(producer) {
 async function fetchAllLedgerPurchases() {
   try {
     const filter = producerLedgerContract.filters.EnergySold();
-    const logs = await producerLedgerContract.queryFilter(filter, START_BLOCK, 'latest');
+    const logs = await queryFilterChunked(producerLedgerContract, filter, START_BLOCK);
 
     const transfers = [];
     for (const log of logs) {
@@ -191,7 +384,7 @@ async function fetchLedgerPurchasesByBuyer(buyerFilter) {
   try {
     const buyer = ethers.getAddress(buyerFilter);
     const filter = producerLedgerContract.filters.EnergySold(null, buyer);
-    const logs = await producerLedgerContract.queryFilter(filter, START_BLOCK, 'latest');
+    const logs = await queryFilterChunked(producerLedgerContract, filter, START_BLOCK);
 
     const transfers = [];
     for (const log of logs) {
@@ -226,7 +419,7 @@ async function fetchLedgerPurchaseTransfers(producer, buyerFilter) {
   try {
     const producerAddr = ethers.getAddress(producer);
     const filter = producerLedgerContract.filters.EnergySold(producerAddr);
-    const logs = await producerLedgerContract.queryFilter(filter, START_BLOCK, 'latest');
+    const logs = await queryFilterChunked(producerLedgerContract, filter, START_BLOCK);
 
     const transfers = [];
     for (const log of logs) {
@@ -270,7 +463,7 @@ async function getOnChainProducerRate(producer) {
 async function fetchLedgerSales(producer) {
   try {
     const soldFilter = producerLedgerContract.filters.EnergySold(producer);
-    const soldLogs = await producerLedgerContract.queryFilter(soldFilter, START_BLOCK, 'latest');
+    const soldLogs = await queryFilterChunked(producerLedgerContract, soldFilter, START_BLOCK);
 
     const devices = await getKnownConsumerMeterDevices();
     const readingsMap = await buildMeterReadingsMap(devices);
@@ -320,7 +513,7 @@ async function fetchLedgerSales(producer) {
 /** 생산자 지갑으로 직접 들어온 WON 송금 → 판매 기록 (P2P transferWon) */
 async function fetchWonInboundSales(producer, ratePerKwh) {
   const filter = wonContract.filters.Transfer(null, producer);
-  const logs = await wonContract.queryFilter(filter, START_BLOCK, 'latest');
+  const logs = await queryFilterChunked(wonContract, filter, START_BLOCK);
   const rate = ratePerKwh > 0 ? ratePerKwh : 150;
 
   const sales = logs.map((log) => {
@@ -384,7 +577,7 @@ async function buildProducerPayload(producer) {
   const availableWh = Math.max(0, Number((meterTotalWh - soldWh).toFixed(4)));
   const totalWonReceived = Number(sales.reduce((sum, s) => sum + s.wonAmount, 0).toFixed(6));
 
-  const currentBlock = await provider.getBlockNumber();
+  const currentBlock = await getLatestBlockNumber();
 
   return {
     wallet: producer,
@@ -523,7 +716,7 @@ app.get('/api/energy', async (req, res) => {
     if (!wallet || wallet === 'unknown') throw new Error("Wallet address is required");
 
     const filter = meterContract.filters.EnergyDataRecorded(wallet);
-    const logs = await meterContract.queryFilter(filter, START_BLOCK, 'latest');
+    const logs = await queryFilterChunked(meterContract, filter, START_BLOCK);
     
     let totalWh = 0;
     let readings = logs.map(log => {
@@ -551,7 +744,7 @@ app.get('/api/energy', async (req, res) => {
     });
 
     totalWh = Number(totalWh.toFixed(4));
-    const currentBlock = await provider.getBlockNumber();
+    const currentBlock = await getLatestBlockNumber();
 
     res.json({
       wallet: wallet,
@@ -641,7 +834,7 @@ app.get('/api/energy/settlements', async (req, res) => {
     if (isValidAddress(consumerParam)) {
       const consumer = ethers.getAddress(consumerParam);
       const fromFilter = wonContract.filters.Transfer(consumer, null);
-      const fromLogs = await wonContract.queryFilter(fromFilter, START_BLOCK, 'latest');
+      const fromLogs = await queryFilterChunked(wonContract, fromFilter, START_BLOCK);
 
       for (const log of fromLogs) {
         if (isValidAddress(supplierParam) &&
@@ -666,7 +859,7 @@ app.get('/api/energy/settlements', async (req, res) => {
         const candidateSeen = new Set();
         for (const supplier of supplierSet) {
           const toFilter = wonContract.filters.Transfer(null, supplier);
-          const toLogs = await wonContract.queryFilter(toFilter, START_BLOCK, 'latest');
+          const toLogs = await queryFilterChunked(wonContract, toFilter, START_BLOCK);
           for (const log of toLogs) {
             const txHash = log.transactionHash;
             if (candidateSeen.has(txHash)) continue;
@@ -716,7 +909,7 @@ app.get('/api/energy/settlements', async (req, res) => {
 
       for (const supplier of suppliers) {
         const filter = wonContract.filters.Transfer(null, supplier);
-        const logs = await wonContract.queryFilter(filter, START_BLOCK, 'latest');
+        const logs = await queryFilterChunked(wonContract, filter, START_BLOCK);
         for (const log of logs) {
           await pushTransfer(log);
         }
@@ -786,7 +979,7 @@ app.get('/api/producer', async (req, res) => {
 // ----------------------------------------------------
 app.get('/api/energy/network', async (req, res) => {
   try {
-    const blockNum = await provider.getBlockNumber();
+    const blockNum = await getLatestBlockNumber();
     res.json({
       network: 'Arbitrum Sepolia',
       chainId: 421614,
@@ -820,7 +1013,21 @@ async function tryBootstrapLedgerRatesOnStartup() {
   }
 }
 
+async function warmEventCachesOnStartup() {
+  try {
+    console.log('🔥 온체인 이벤트 캐시 워밍업 시작…');
+    await queryFilterChunked(meterContract, meterContract.filters.EnergyDataRecorded(), START_BLOCK);
+    await queryFilterChunked(producerMeterContract, producerMeterContract.filters.EnergyProduced(), START_BLOCK);
+    await queryFilterChunked(producerLedgerContract, producerLedgerContract.filters.EnergySold(), START_BLOCK);
+    await queryFilterChunked(wonContract, wonContract.filters.Transfer(), START_BLOCK);
+    console.log('✅ 온체인 이벤트 캐시 워밍업 완료');
+  } catch (err) {
+    console.warn('⚠ 온체인 캐시 워밍업 일부 실패 (요청 시 자동 재시도):', err.message);
+  }
+}
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Independent Web3 Backend running on port ${PORT}`);
   tryBootstrapLedgerRatesOnStartup();
+  warmEventCachesOnStartup();
 });
